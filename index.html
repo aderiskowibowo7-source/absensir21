@@ -573,7 +573,24 @@
             updateUI();
         }
 
-        // 5. UPDATE UI (POTONGAN <8 JAM BULAT RP 30.000)
+        // HELPER DURASI & PENGECUALIAN SHIFT MALAM (21:00 - 23:59 PULANG 03:30 - 06:00)
+        function hitungStatusJamKerja(jamM, jamP) {
+            let [h1, m1] = jamM.split(':').map(Number);
+            let [h2, m2] = jamP.split(':').map(Number);
+            let tMasuk = h1 + m1 / 60;
+            let tPulang = h2 + m2 / 60;
+
+            let durasi = tPulang - tMasuk;
+            if (durasi < 0) durasi += 24;
+
+            // Pengecualian shift malam: masuk antara 21:00 - 23:59 dan pulang antara 03:30 - 06:00 pagi
+            let isShiftMalamFull = (tMasuk >= 21.0 && tMasuk <= 23.99 && tPulang >= 3.5 && tPulang <= 6.0);
+            let kenaPotongan = (durasi > 0 && durasi < 8 && !isShiftMalamFull);
+
+            return { durasi, kenaPotongan, isShiftMalamFull };
+        }
+
+        // 5. UPDATE UI
         function updateUI() {
             if (!currentUser) return;
             const targetNama = (currentRole === 'admin') ? selectedKaryawan : currentUser;
@@ -632,15 +649,6 @@
             document.getElementById('totalAbsen').innerText = `${totalAbsen} Hari`;
             document.getElementById('totalLembur').innerText = `${totalLemburCount} Kali`;
 
-            // Helper Hitung Durasi (Support lewat tengah malam)
-            const hitungDurasiJam = (jamM, jamP) => {
-                let [h1, m1] = jamM.split(':').map(Number);
-                let [h2, m2] = jamP.split(':').map(Number);
-                let durasi = (h2 + m2 / 60) - (h1 + m1 / 60);
-                if (durasi < 0) durasi += 24;
-                return durasi;
-            };
-
             // RUMUS GAJI (KHUSUS TAMPILAN ADMIN)
             if (currentRole === 'admin') {
                 let totalHariSiklusBerjalan = totalHadir + totalAbsen;
@@ -651,9 +659,9 @@
 
                 listAbsenPeriod.forEach(item => {
                     if (item.jamMasuk && item.jamPulang && item.status !== 'Tidak Masuk') {
-                        let durasiJam = hitungDurasiJam(item.jamMasuk, item.jamPulang);
-                        if (durasiJam > 0 && durasiJam < 8) {
-                            totalPotonganKurangJam += 30000; // Bulat Rp 30.000
+                        let cek = hitungStatusJamKerja(item.jamMasuk, item.jamPulang);
+                        if (cek.kenaPotongan) {
+                            totalPotonganKurangJam += 30000;
                         }
                     }
                 });
@@ -671,10 +679,22 @@
                 document.getElementById('gajiBersih').innerText = `Rp ${Math.round(gajiBersih).toLocaleString('id-ID')}`;
             }
 
-            // KONTROL TOMBOL ABSENSI HARI INI
-            const todayFormatted = new Date().toISOString().slice(0, 10);
+            // KONTROL TOMBOL ABSENSI HARI INI (Mendukung shift malam lewat tengah malam)
+            const now = new Date();
+            const todayFormatted = now.toISOString().slice(0, 10);
+            const yesterday = new Date(now);
+            yesterday.setDate(yesterday.getDate() - 1);
+            const yesterdayFormatted = yesterday.toISOString().slice(0, 10);
+
+            // Cek jika ada absen kemarin malam yang belum dipulangkan (shift malam)
+            const absenKemarinBelumPulangKey = Object.keys(rawAbsenData).find(k => 
+                rawAbsenData[k].rawDate === yesterdayFormatted && 
+                rawAbsenData[k].status !== 'Tidak Masuk' && 
+                !rawAbsenData[k].jamPulang
+            );
             const absenHariIniKey = Object.keys(rawAbsenData).find(k => rawAbsenData[k].rawDate === todayFormatted);
-            const absenHariIni = absenHariIniKey ? rawAbsenData[absenHariIniKey] : null;
+            
+            const absenAktif = absenKemarinBelumPulangKey ? rawAbsenData[absenKemarinBelumPulangKey] : (absenHariIniKey ? rawAbsenData[absenHariIniKey] : null);
 
             const btnMasuk = document.getElementById('btnAbsenMasuk');
             const btnPulang = document.getElementById('btnAbsenPulang');
@@ -682,19 +702,19 @@
             const btnTdkMasuk = document.getElementById('btnTidakMasuk');
             const badgeHariIni = document.getElementById('statusHariIniBadge');
 
-            if (absenHariIni) {
+            if (absenAktif) {
                 btnMasuk.disabled = true;
                 btnTdkMasuk.disabled = true;
                 
-                if (absenHariIni.status === 'Tidak Masuk') {
+                if (absenAktif.status === 'Tidak Masuk') {
                     btnPulang.disabled = true;
                     btnLembur.disabled = true;
                     badgeHariIni.innerText = 'Tidak Masuk / Izin';
                     badgeHariIni.className = 'badge bg-danger badge-compact';
                 } else {
-                    btnPulang.disabled = !!absenHariIni.jamPulang;
-                    btnLembur.disabled = !!absenHariIni.lembur;
-                    badgeHariIni.innerText = absenHariIni.jamPulang ? 'Sudah Pulang' : 'Sudah Masuk';
+                    btnPulang.disabled = !!absenAktif.jamPulang;
+                    btnLembur.disabled = !!absenAktif.lembur;
+                    badgeHariIni.innerText = absenAktif.jamPulang ? 'Sudah Pulang' : 'Sudah Masuk';
                     badgeHariIni.className = 'badge bg-success badge-compact';
                 }
             } else {
@@ -716,15 +736,18 @@
                 listAbsenPeriod.forEach(item => {
                     let durasiStr = '-';
                     let potonganJamRp = 0;
+                    let badgeShiftMalam = '';
 
                     if (item.jamMasuk && item.jamPulang && item.status !== 'Tidak Masuk') {
-                        let durasiJam = hitungDurasiJam(item.jamMasuk, item.jamPulang);
-                        if (durasiJam > 0) {
-                            let hrs = Math.floor(durasiJam);
-                            let mins = Math.round((durasiJam - hrs) * 60);
+                        let cek = hitungStatusJamKerja(item.jamMasuk, item.jamPulang);
+                        if (cek.durasi > 0) {
+                            let hrs = Math.floor(cek.durasi);
+                            let mins = Math.round((cek.durasi - hrs) * 60);
                             durasiStr = `${hrs}j ${mins}m`;
-                            if (durasiJam < 8) {
+                            if (cek.kenaPotongan) {
                                 potonganJamRp = 30000;
+                            } else if (cek.isShiftMalamFull) {
+                                badgeShiftMalam = ` <span class="badge bg-info text-dark" style="font-size:0.68rem;">Shift Malam</span>`;
                             }
                         }
                     }
@@ -741,7 +764,7 @@
                         : `<span class="text-muted small">-</span>`;
 
                     let ketPotongan = (currentRole === 'admin' && potonganJamRp > 0) 
-                        ? ` <span class="text-danger small fw-bold">(-Rp30.000)</span>` : '';
+                        ? ` <span class="text-danger small fw-bold">(-Rp30.000)</span>` : badgeShiftMalam;
 
                     let pendapatanHari = (cfg.tipe === 'Harian' && item.status !== 'Tidak Masuk') 
                         ? (cfg.nominal - potonganJamRp + (item.lembur ? cfg.lembur : 0)) 
@@ -947,19 +970,28 @@
         function eksekusiSimpanPulang(fotoSelfieBase64) {
             const targetNama = (currentRole === 'admin') ? selectedKaryawan : currentUser;
             const inputJam = document.getElementById('inputJamManual');
-            const todayFormatted = new Date().toISOString().slice(0, 10);
+            
+            const sekarang = new Date();
+            const todayFormatted = sekarang.toISOString().slice(0, 10);
+            const yesterday = new Date(sekarang);
+            yesterday.setDate(yesterday.getDate() - 1);
+            const yesterdayFormatted = yesterday.toISOString().slice(0, 10);
 
             const rawAbsenData = localAbsen[targetNama] || {};
-            const keyHariIni = Object.keys(rawAbsenData).find(k => rawAbsenData[k].rawDate === todayFormatted);
+            // Cari absen kemarin malam yang belum pulang dulu (shift malam), jika tidak ada baru cari hari ini
+            const keyAktif = Object.keys(rawAbsenData).find(k => 
+                rawAbsenData[k].rawDate === yesterdayFormatted && 
+                rawAbsenData[k].status !== 'Tidak Masuk' && 
+                !rawAbsenData[k].jamPulang
+            ) || Object.keys(rawAbsenData).find(k => rawAbsenData[k].rawDate === todayFormatted);
 
-            if (keyHariIni) {
-                const sekarang = new Date();
+            if (keyAktif) {
                 const jamPulangStr = (currentRole === 'admin' && inputJam && inputJam.value) ? inputJam.value : sekarang.toTimeString().slice(0, 5);
                 
                 const updateData = { jamPulang: jamPulangStr };
                 if (fotoSelfieBase64) updateData.fotoPulang = fotoSelfieBase64;
 
-                refAbsen.child(targetNama).child(keyHariIni).update(updateData);
+                refAbsen.child(targetNama).child(keyAktif).update(updateData);
                 if (inputJam) inputJam.value = '';
                 alert('Absen Pulang Berhasil!');
             }
@@ -967,12 +999,21 @@
 
         function lakukanLembur() {
             const targetNama = (currentRole === 'admin') ? selectedKaryawan : currentUser;
-            const todayFormatted = new Date().toISOString().slice(0, 10);
-            const rawAbsenData = localAbsen[targetNama] || {};
-            const keyHariIni = Object.keys(rawAbsenData).find(k => rawAbsenData[k].rawDate === todayFormatted);
+            const sekarang = new Date();
+            const todayFormatted = sekarang.toISOString().slice(0, 10);
+            const yesterday = new Date(sekarang);
+            yesterday.setDate(yesterday.getDate() - 1);
+            const yesterdayFormatted = yesterday.toISOString().slice(0, 10);
 
-            if (keyHariIni) {
-                refAbsen.child(targetNama).child(keyHariIni).update({ lembur: true });
+            const rawAbsenData = localAbsen[targetNama] || {};
+            const keyAktif = Object.keys(rawAbsenData).find(k => 
+                rawAbsenData[k].rawDate === yesterdayFormatted && 
+                rawAbsenData[k].status !== 'Tidak Masuk' && 
+                !rawAbsenData[k].jamPulang
+            ) || Object.keys(rawAbsenData).find(k => rawAbsenData[k].rawDate === todayFormatted);
+
+            if (keyAktif) {
+                refAbsen.child(targetNama).child(keyAktif).update({ lembur: true });
                 alert('Catat Lembur Berhasil!');
             }
         }
@@ -1201,12 +1242,9 @@
 
             listAbsen.forEach(item => {
                 if (item.jamMasuk && item.jamPulang && item.status !== 'Tidak Masuk') {
-                    let [h1, m1] = item.jamMasuk.split(':').map(Number);
-                    let [h2, m2] = item.jamPulang.split(':').map(Number);
-                    let durasiJam = (h2 + m2/60) - (h1 + m1/60);
-                    if (durasiJam < 0) durasiJam += 24;
-                    if (durasiJam > 0 && durasiJam < 8) {
-                        totalPotonganKurangJam += 30000; // Bulat Rp 30.000
+                    let cek = hitungStatusJamKerja(item.jamMasuk, item.jamPulang);
+                    if (cek.kenaPotongan) {
+                        totalPotonganKurangJam += 30000;
                         jumlahHariKurangJam++;
                     }
                 }
